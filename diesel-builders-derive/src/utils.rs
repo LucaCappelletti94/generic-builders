@@ -7,6 +7,26 @@ pub(crate) fn typenum_ident(index: usize) -> syn::Ident {
     syn::Ident::new(&format!("U{index}"), proc_macro2::Span::call_site())
 }
 
+/// Builds the call-site identifier of a generated method named `name`.
+///
+/// A keyword of any edition becomes a raw identifier. `None` reports a name
+/// no identifier may spell, such as an empty name, a leading digit, `self` or
+/// `_`.
+pub(crate) fn method_ident(name: &str) -> Option<syn::Ident> {
+    let span = proc_macro2::Span::call_site();
+    match name {
+        "" | "_" | "crate" | "self" | "super" | "Self" => None,
+        _ if name.starts_with(|character: char| character.is_ascii_digit()) => None,
+        "abstract" | "as" | "async" | "await" | "become" | "box" | "break" | "const"
+        | "continue" | "do" | "dyn" | "else" | "enum" | "extern" | "false" | "final" | "fn"
+        | "for" | "gen" | "if" | "impl" | "in" | "let" | "loop" | "macro" | "match" | "mod"
+        | "move" | "mut" | "override" | "priv" | "pub" | "ref" | "return" | "static" | "struct"
+        | "trait" | "true" | "try" | "type" | "typeof" | "unsafe" | "unsized" | "use"
+        | "virtual" | "where" | "while" | "yield" => Some(syn::Ident::new_raw(name, span)),
+        _ => Some(syn::Ident::new(name, span)),
+    }
+}
+
 /// Convert a `snake_case` string to `CamelCase`.
 ///
 /// This helper is used by the procedural macros to derive Rust identifiers

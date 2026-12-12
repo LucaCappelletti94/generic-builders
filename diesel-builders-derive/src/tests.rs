@@ -245,6 +245,126 @@ struct Reading {
     );
 }
 
+/// Method names the expansion must spell as raw identifiers.
+const RAW_KEYWORDS: &[&str] = &[
+    "abstract", "as", "async", "await", "become", "box", "break", "const", "continue", "do", "dyn",
+    "else", "enum", "extern", "false", "final", "fn", "for", "gen", "if", "impl", "in", "let",
+    "loop", "macro", "match", "mod", "move", "mut", "override", "priv", "pub", "ref", "return",
+    "static", "struct", "trait", "true", "try", "type", "typeof", "unsafe", "unsized", "use",
+    "virtual", "where", "while", "yield",
+];
+
+/// Method names no identifier, raw or not, may spell.
+const UNSPELLABLE_KEYWORDS: &[&str] = &["crate", "self", "super", "Self"];
+
+/// Expands `source`, requires valid Rust, and returns the names of the methods
+/// its traits declare.
+fn expanded_trait_method_names(source: &str) -> Vec<String> {
+    let tokens = run_derive(source).expect("expected accepted input to expand");
+    let parsed: syn::File = syn::parse2(tokens).expect("expected expansion to be valid Rust");
+    parsed
+        .items
+        .iter()
+        .filter_map(|item| {
+            match item {
+                syn::Item::Trait(trait_item) => Some(trait_item),
+                _ => None,
+            }
+        })
+        .flat_map(|trait_item| &trait_item.items)
+        .filter_map(|item| {
+            match item {
+                syn::TraitItem::Fn(method) => Some(method.sig.ident.to_string()),
+                _ => None,
+            }
+        })
+        .collect()
+}
+
+/// Expands a model with a foreign key column named `column` and returns its
+/// trait method names.
+fn foreign_key_method_names(column: &str) -> Vec<String> {
+    expanded_trait_method_names(&format!(
+        r"
+#[table_model(surrogate_key, foreign_key({column}, (parent_table::id)))]
+#[diesel(table_name = satellite_table)]
+struct Satellite {{
+    id: i32,
+    {column}: i32,
+}}
+"
+    ))
+}
+
+/// Expands a model with a mandatory triangular field named `field` and returns
+/// its trait method names.
+fn triangular_method_names(field: &str) -> Vec<String> {
+    expanded_trait_method_names(&format!(
+        r"
+struct Child {{
+    #[same_as(satellite_table::parent_id)]
+    id: i32,
+    #[mandatory(satellite_table)]
+    {field}: i32,
+}}
+"
+    ))
+}
+
+/// A foreign key column whose stem is a keyword gets a raw accessor.
+#[test]
+fn keyword_foreign_key_stem_expands_to_raw_accessor() {
+    for keyword in RAW_KEYWORDS {
+        let names = foreign_key_method_names(&format!("{keyword}_id"));
+        assert!(names.contains(&format!("r#{keyword}")), "`{keyword}_id` lacks `r#{keyword}`");
+    }
+}
+
+/// A foreign key column whose stem no raw identifier may spell keeps the
+/// `_fk` accessor of a column without an `_id` suffix.
+#[test]
+fn unspellable_foreign_key_stem_expands_to_fk_accessor() {
+    for keyword in UNSPELLABLE_KEYWORDS.iter().chain(&["_"]) {
+        let names = foreign_key_method_names(&format!("{keyword}_id"));
+        assert!(names.contains(&format!("{keyword}_id_fk")), "`{keyword}_id` lacks `_fk`");
+    }
+}
+
+/// A triangular `_id` field whose stem is a keyword gets a raw builder method.
+#[test]
+fn keyword_triangular_stem_expands_to_raw_builder_method() {
+    for keyword in RAW_KEYWORDS {
+        let names = triangular_method_names(&format!("{keyword}_id"));
+        assert!(names.contains(&format!("r#{keyword}")), "`{keyword}_id` lacks `r#{keyword}`");
+    }
+}
+
+/// A triangular `_id` field whose stem no raw identifier may spell keeps the
+/// `_builder` method of a field without an `_id` suffix.
+#[test]
+fn unspellable_triangular_stem_expands_to_builder_method() {
+    for keyword in UNSPELLABLE_KEYWORDS {
+        let names = triangular_method_names(&format!("{keyword}_id"));
+        assert!(names.contains(&format!("{keyword}_builder")), "`{keyword}_id` lacks `_builder`");
+    }
+}
+
+/// A keyword field gets raw getter and setter methods.
+#[test]
+fn keyword_field_expands_to_raw_methods() {
+    for keyword in RAW_KEYWORDS {
+        let names = expanded_trait_method_names(&format!(
+            r"
+struct Reading {{
+    id: i32,
+    r#{keyword}: i32,
+}}
+"
+        ));
+        assert!(names.contains(&format!("r#{keyword}")), "`r#{keyword}` lacks a raw method");
+    }
+}
+
 /// The model with a composite explicit foreign key expands to a parseable
 /// expansion.
 #[test]

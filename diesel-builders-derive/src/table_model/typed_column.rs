@@ -76,14 +76,14 @@ fn generate_field_traits(
     let clean_field_name = field_name_str.trim_start_matches("r#");
 
     let trimmed = clean_field_name.trim_start_matches('_');
-    let starts_with_digit = trimmed.chars().next().is_some_and(|c| c.is_ascii_digit());
-    let method_name_str = if trimmed.is_empty() || starts_with_digit {
-        format!("{clean_field_name}_field")
-    } else {
-        trimmed.to_string()
-    };
-    let method_name_ident = syn::parse_str::<syn::Ident>(&method_name_str)
-        .unwrap_or_else(|_| syn::Ident::new_raw(&method_name_str, proc_macro2::Span::call_site()));
+    let (method_name_str, method_name_ident) = crate::utils::method_ident(trimmed).map_or_else(
+        || {
+            let method_name_str = format!("{clean_field_name}_field");
+            let method_name_ident = ident(&method_name_str);
+            (method_name_str, method_name_ident)
+        },
+        |method_name_ident| (trimmed.to_string(), method_name_ident),
+    );
 
     let camel_cased_field_name = snake_to_camel_case(&method_name_str);
 
@@ -318,8 +318,8 @@ struct TriangularMethods {
     try_model: Ident,
     /// Fallible by-reference model setter (`try_{base}_model_ref`).
     try_model_ref: Ident,
-    /// Owned-`self` builder setter (`{base}` for `_id` columns, else
-    /// `{base}_builder`).
+    /// Owned-`self` builder setter (`{base}` for `_id` columns whose base an
+    /// identifier may spell, else `{base}_builder`).
     builder: Ident,
     /// By-reference builder setter.
     builder_ref: Ident,
@@ -332,7 +332,8 @@ struct TriangularMethods {
 /// Derives the [`TriangularMethods`] identifiers for a field.
 ///
 /// `_id` columns expose the relation under the bare base name (for example
-/// `mandatory_id` yields `.mandatory(...)`), while other columns use explicit
+/// `mandatory_id` yields `.mandatory(...)`, and `use_id` yields `.r#use(...)`),
+/// while other columns and base names no identifier may spell use explicit
 /// `_builder` suffixes. Model methods always keep the `_model` suffix to avoid
 /// colliding with the builder methods, which would make trait method
 /// resolution ambiguous.
@@ -342,11 +343,10 @@ fn triangular_method_idents(clean_field_name: &str) -> TriangularMethods {
         if let Some(stripped) = s.strip_suffix("_id") { stripped } else { s }
     };
     let is_id_col = clean_field_name.ends_with("_id");
-    let builder_name = if is_id_col {
-        clean_base_field_name.to_string()
-    } else {
-        format!("{clean_base_field_name}_builder")
-    };
+    let builder = is_id_col
+        .then(|| crate::utils::method_ident(clean_base_field_name))
+        .flatten()
+        .unwrap_or_else(|| ident(&format!("{clean_base_field_name}_builder")));
     let builder_ref_name = if is_id_col {
         format!("{clean_base_field_name}_ref")
     } else {
@@ -367,7 +367,7 @@ fn triangular_method_idents(clean_field_name: &str) -> TriangularMethods {
         model_ref: ident(&format!("{clean_base_field_name}_model_ref")),
         try_model: ident(&format!("try_{clean_base_field_name}_model")),
         try_model_ref: ident(&format!("try_{clean_base_field_name}_model_ref")),
-        builder: ident(&builder_name),
+        builder,
         builder_ref: ident(&builder_ref_name),
         try_builder: ident(&try_builder_name),
         try_builder_ref: ident(&try_builder_ref_name),
