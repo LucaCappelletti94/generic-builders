@@ -290,13 +290,10 @@ pub fn generate_fpk_impl(column: &syn::Path, referenced_table: &syn::Path) -> Op
     let last_segment = referenced_table.segments.last()?;
     let referenced_table_name = last_segment.ident.to_string();
 
-    // Generate method name based on column name
-    let stripped = column_name.strip_suffix("_id");
-    let method_name = match stripped {
-        Some(stripped) if !stripped.is_empty() => stripped.to_string(),
-        _ => format!("{column_name}_fk"),
-    };
-    let method_ident = syn::Ident::new(&method_name, proc_macro2::Span::call_site());
+    let method_ident =
+        column_name.strip_suffix("_id").and_then(crate::utils::method_ident).unwrap_or_else(|| {
+            syn::Ident::new(&format!("{column_name}_fk"), proc_macro2::Span::call_site())
+        });
 
     // Generate trait name
     // Extract table name from column path (second-to-last segment)
