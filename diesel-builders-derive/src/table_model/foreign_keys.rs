@@ -361,8 +361,8 @@ pub fn generate_fpk_impl(column: &syn::Path, referenced_table: &syn::Path) -> Op
 struct CapturedForeignKey<'a> {
     /// Host table field identifiers forming the foreign key
     host_fields: Vec<&'a Field>,
-    /// Referenced column paths in the target table
-    ref_cols: Vec<TokenStream>,
+    /// Nested tuple type of the referenced columns in the target table
+    referenced_index: TokenStream,
     /// Unique key for grouping foreign keys that reference the same index
     grouping_key: String,
 }
@@ -408,7 +408,13 @@ fn collect_foreign_keys<'a>(
     collect_triangular_foreign_keys(fields, foreign_keys, &mut captured_keys)?;
 
     // Collect implicit foreign keys from ancestors
-    collect_ancestor_foreign_keys(fields, ancestors, primary_key_columns, &mut captured_keys)?;
+    collect_ancestor_foreign_keys(
+        fields,
+        foreign_keys,
+        ancestors,
+        primary_key_columns,
+        &mut captured_keys,
+    )?;
 
     // Collect explicit foreign keys from attributes
     collect_explicit_foreign_keys(fields, foreign_keys, &mut captured_keys)?;
@@ -417,8 +423,14 @@ fn collect_foreign_keys<'a>(
 }
 
 /// Collects foreign keys from ancestor relations.
+///
+/// The key column at position i references the ancestor's primary key column
+/// at position i, whatever either is named. An explicit foreign key whose
+/// referenced columns are the ancestor columns named like the key columns
+/// shares their group.
 fn collect_ancestor_foreign_keys<'a>(
     fields: &'a syn::punctuated::Punctuated<Field, syn::token::Comma>,
+    foreign_keys: &[ForeignKeyAttribute],
     ancestors: Option<&[syn::Path]>,
     primary_key_columns: &[Ident],
     captured_keys: &mut Vec<CapturedForeignKey<'a>>,
@@ -432,25 +444,31 @@ fn collect_ancestor_foreign_keys<'a>(
                 })
             })
             .collect::<syn::Result<Vec<_>>>()?;
+        let explicit_grouping_keys = foreign_keys
+            .iter()
+            .map(|fk| referenced_columns_grouping_key(&fk.referenced_columns))
+            .collect::<syn::Result<Vec<_>>>()?;
         for (index, ancestor_path) in ancestors.iter().enumerate() {
+            let referenced_index = quote! {
+                <#ancestor_path::table as ::diesel_builders::TableExt>::NestedPrimaryKeyColumns
+            };
             let ancestor_table_name = crate::utils::last_segment_ident(ancestor_path)?;
-            let ref_cols = primary_key_columns
-                .iter()
-                .map(|pk| {
-                    quote! { #ancestor_path::#pk }
-                })
-                .collect();
-            let grouping_key = primary_key_columns
+            let named_grouping_key = primary_key_columns
                 .iter()
                 .map(|pk| format!("{ancestor_table_name}::{pk}"))
                 .collect::<Vec<_>>()
                 .join(", ");
+            let grouping_key = if explicit_grouping_keys.contains(&named_grouping_key) {
+                named_grouping_key
+            } else {
+                format!("{} primary key", quote!(#ancestor_path))
+            };
             let host_fields = if index + 1 == ancestors.len() {
                 std::mem::take(&mut host_fields)
             } else {
                 host_fields.clone()
             };
-            captured_keys.push(CapturedForeignKey { host_fields, ref_cols, grouping_key });
+            captured_keys.push(CapturedForeignKey { host_fields, referenced_index, grouping_key });
         }
     }
     Ok(())
@@ -469,10 +487,10 @@ fn collect_triangular_foreign_keys<'a>(
         let grouping_key = column_grouping_label(&referenced_column)?;
         captured_keys.push(CapturedForeignKey {
             host_fields: vec![key, mirrored],
-            ref_cols: vec![
+            referenced_index: crate::utils::format_as_nested_tuple([
                 quote!(<#referenced_table::table as ::diesel::Table>::PrimaryKey),
                 quote!(#referenced_column),
-            ],
+            ]),
             grouping_key,
         });
     }
@@ -499,14 +517,7 @@ fn collect_explicit_foreign_keys<'a>(
             });
         }
 
-        let ref_cols_tokens: Vec<_> = ref_cols_paths.iter().map(|p| quote!(#p)).collect();
-
-        // Create a unique grouping key from the referenced columns
-        // This logic ensures that FKs targeting the same sets of columns are
-        // grouped together for iteration.
-        let parts: Vec<String> =
-            ref_cols_paths.iter().map(column_grouping_label).collect::<syn::Result<Vec<_>>>()?;
-        let grouping_key = parts.join(", ");
+        let grouping_key = referenced_columns_grouping_key(ref_cols_paths)?;
 
         let mut host_fields = Vec::new();
         for host_col_ident in &fk.host_columns {
@@ -524,11 +535,20 @@ fn collect_explicit_foreign_keys<'a>(
 
         captured_keys.push(CapturedForeignKey {
             host_fields,
-            ref_cols: ref_cols_tokens,
+            referenced_index: crate::utils::format_as_nested_tuple(ref_cols_paths),
             grouping_key,
         });
     }
     Ok(())
+}
+
+/// Joins the `table::column` labels of referenced columns into the key that
+/// groups foreign keys targeting the same columns.
+///
+/// # Errors
+/// Fails when a column path has no segments.
+fn referenced_columns_grouping_key(columns: &[syn::Path]) -> syn::Result<String> {
+    Ok(columns.iter().map(column_grouping_label).collect::<syn::Result<Vec<_>>>()?.join(", "))
 }
 
 /// Checks whether a group's disambiguators allow the group to apply. A
@@ -558,16 +578,16 @@ fn column_grouping_label(path: &syn::Path) -> syn::Result<String> {
 /// Groups foreign keys by their referenced index.
 fn group_by_referenced_index<'a, 'b>(
     captured_keys: &'b [CapturedForeignKey<'a>],
-) -> std::collections::HashMap<&'b str, (&'b [TokenStream], Vec<&'b CapturedForeignKey<'a>>)> {
+) -> std::collections::HashMap<&'b str, (&'b TokenStream, Vec<&'b CapturedForeignKey<'a>>)> {
     use std::collections::HashMap;
 
-    let mut groups: HashMap<&'b str, (&'b [TokenStream], Vec<&'b CapturedForeignKey<'a>>)> =
+    let mut groups: HashMap<&'b str, (&'b TokenStream, Vec<&'b CapturedForeignKey<'a>>)> =
         HashMap::new();
 
     for key in captured_keys {
         groups
             .entry(key.grouping_key.as_str())
-            .or_insert_with(|| (key.ref_cols.as_slice(), Vec::new()))
+            .or_insert_with(|| (&key.referenced_index, Vec::new()))
             .1
             .push(key);
     }
@@ -578,19 +598,14 @@ fn group_by_referenced_index<'a, 'b>(
 /// Generates `IterForeignKey` trait implementations for each group of foreign
 /// keys.
 fn generate_impls_for_groups<'b>(
-    groups: std::collections::HashMap<
-        &'b str,
-        (&'b [TokenStream], Vec<&'b CapturedForeignKey<'_>>),
-    >,
+    groups: std::collections::HashMap<&'b str, (&'b TokenStream, Vec<&'b CapturedForeignKey<'_>>)>,
     table_module: &Ident,
     model_ident: &Ident,
 ) -> syn::Result<Vec<TokenStream>> {
     let mut impls = Vec::new();
     let mut dyn_impl_branches = Vec::new();
 
-    for (_, (ref_cols, keys)) in groups {
-        let idx_type = crate::utils::format_as_nested_tuple(ref_cols);
-
+    for (_, (idx_type, keys)) in groups {
         let Some(first_key) = keys.first() else {
             return Err(syn::Error::new(
                 proc_macro2::Span::call_site(),
