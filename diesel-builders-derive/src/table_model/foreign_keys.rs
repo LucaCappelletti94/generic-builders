@@ -444,22 +444,24 @@ fn collect_ancestor_foreign_keys<'a>(
                 })
             })
             .collect::<syn::Result<Vec<_>>>()?;
-        let explicit_grouping_keys = foreign_keys
-            .iter()
-            .map(|fk| referenced_columns_grouping_key(&fk.referenced_columns))
-            .collect::<syn::Result<Vec<_>>>()?;
         for (index, ancestor_path) in ancestors.iter().enumerate() {
             let referenced_index = quote! {
                 <#ancestor_path::table as ::diesel_builders::TableExt>::NestedPrimaryKeyColumns
             };
             let ancestor_table_name = crate::utils::last_segment_ident(ancestor_path)?;
-            let named_grouping_key = primary_key_columns
-                .iter()
-                .map(|pk| format!("{ancestor_table_name}::{pk}"))
-                .collect::<Vec<_>>()
-                .join(", ");
-            let grouping_key = if explicit_grouping_keys.contains(&named_grouping_key) {
-                named_grouping_key
+            let shares_named_group = foreign_keys.iter().any(|fk| {
+                fk.referenced_columns.len() == primary_key_columns.len()
+                    && fk.referenced_columns.iter().zip(primary_key_columns).all(|(column, pk)| {
+                        column_table_ident(column) == Some(ancestor_table_name)
+                            && column.segments.last().is_some_and(|segment| segment.ident == *pk)
+                    })
+            });
+            let grouping_key = if shares_named_group {
+                primary_key_columns
+                    .iter()
+                    .map(|pk| format!("{ancestor_table_name}::{pk}"))
+                    .collect::<Vec<_>>()
+                    .join(", ")
             } else {
                 format!("{} primary key", quote!(#ancestor_path))
             };
@@ -517,7 +519,12 @@ fn collect_explicit_foreign_keys<'a>(
             });
         }
 
-        let grouping_key = referenced_columns_grouping_key(ref_cols_paths)?;
+        // Create a unique grouping key from the referenced columns
+        // This logic ensures that FKs targeting the same sets of columns are
+        // grouped together for iteration.
+        let parts: Vec<String> =
+            ref_cols_paths.iter().map(column_grouping_label).collect::<syn::Result<Vec<_>>>()?;
+        let grouping_key = parts.join(", ");
 
         let mut host_fields = Vec::new();
         for host_col_ident in &fk.host_columns {
@@ -540,15 +547,6 @@ fn collect_explicit_foreign_keys<'a>(
         });
     }
     Ok(())
-}
-
-/// Joins the `table::column` labels of referenced columns into the key that
-/// groups foreign keys targeting the same columns.
-///
-/// # Errors
-/// Fails when a column path has no segments.
-fn referenced_columns_grouping_key(columns: &[syn::Path]) -> syn::Result<String> {
-    Ok(columns.iter().map(column_grouping_label).collect::<syn::Result<Vec<_>>>()?.join(", "))
 }
 
 /// Checks whether a group's disambiguators allow the group to apply. A
